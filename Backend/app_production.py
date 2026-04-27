@@ -5,72 +5,49 @@ Fully compatible with Render, Railway, Heroku, and similar platforms
 
 from flask import Flask, request, jsonify
 from flask_cors import CORS
-import whisper
+import logging
 import os
-import subprocess
-import uuid
 import re
 import requests as http_requests
-import logging
 import sys
 
-# ─────────────────────────────────────────────────────────────────────────────
-# LOGGING CONFIGURATION
-# ─────────────────────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
-    format='%(asctime)s - %(levelname)s - %(message)s',
-    stream=sys.stdout
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    stream=sys.stdout,
 )
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# CORS CONFIGURATION
-# ─────────────────────────────────────────────────────────────────────────────
-CORS(app, resources={
-    r"/*": {
-        "origins": "*",
-        "methods": ["GET", "POST", "OPTIONS"],
-        "allow_headers": ["Content-Type"]
-    }
-})
+CORS(
+    app,
+    resources={
+        r"/*": {
+            "origins": "*",
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type"],
+        }
+    },
+)
 
-# ─────────────────────────────────────────────────────────────────────────────
-# ENVIRONMENT VARIABLES & CONFIG
-# ─────────────────────────────────────────────────────────────────────────────
 PORT = int(os.environ.get("PORT", 5000))
 DEBUG = os.environ.get("DEBUG", "false").lower() == "true"
-FFMPEG_PATH = os.environ.get("FFMPEG_PATH", "ffmpeg")
-WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "base")
+ASR_API_URL = os.environ.get("ASR_API_URL", "")
+ASR_API_KEY = os.environ.get("ASR_API_KEY")
+ASR_FILE_FIELD = os.environ.get("ASR_FILE_FIELD", "audio")
+ASR_TIMEOUT_SECONDS = int(os.environ.get("ASR_TIMEOUT_SECONDS", "45"))
 
-# API Keys (NEVER hardcode these!)
 FAST2SMS_API_KEY = os.environ.get("FAST2SMS_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
-logger.info(f"🚀 Backend starting on PORT: {PORT}")
-logger.info(f"🔊 Whisper model: {WHISPER_MODEL}")
-logger.info(f"📱 Fast2SMS API configured: {bool(FAST2SMS_API_KEY)}")
+logger.info("Backend starting on PORT: %s", PORT)
+logger.info("ASR configured: %s", bool(ASR_API_URL and ASR_API_KEY))
+logger.info("Fast2SMS API configured: %s", bool(FAST2SMS_API_KEY))
 
-# ─────────────────────────────────────────────────────────────────────────────
-# WHISPER MODEL LOADING (with error handling)
-# ─────────────────────────────────────────────────────────────────────────────
-model = None
-try:
-    logger.info(f"Loading Whisper model ({WHISPER_MODEL})...")
-    model = whisper.load_model(WHISPER_MODEL)
-    logger.info("✅ Whisper model loaded successfully")
-except Exception as e:
-    logger.error(f"❌ Failed to load Whisper model: {e}")
-    logger.warning("⚠️ Transcription will be unavailable")
-
-# ─────────────────────────────────────────────────────────────────────────────
-# UTILITY FUNCTIONS
-# ─────────────────────────────────────────────────────────────────────────────
 
 def normalize_text(text):
-    """Normalize Hindi / Hinglish → English keywords"""
+    """Normalize Hindi / Hinglish to English keywords."""
     text = text.lower()
 
     replacements = {
@@ -94,148 +71,145 @@ def normalize_text(text):
 
 
 def filter_allowed_language(text):
-    """Filter to allow only English/Hindi characters"""
+    """Filter to allow only English/Hindi characters."""
     allowed_pattern = r"[^a-zA-Z0-9\s\u0900-\u097F]"
     cleaned = re.sub(allowed_pattern, "", text)
     return cleaned.strip()
 
 
-def check_ffmpeg():
-    """Check if FFmpeg is available"""
+def extract_asr_result(payload):
+    """Extract transcript and language from a generic ASR JSON response."""
+    transcript = payload.get("transcript") or payload.get("text") or payload.get("utterance") or ""
+    language = payload.get("language") or payload.get("detected_language") or payload.get("lang") or "en"
+
+    data = payload.get("data")
+    if not transcript and isinstance(data, dict):
+        transcript = data.get("transcript") or data.get("text") or data.get("utterance") or ""
+        language = data.get("language") or data.get("detected_language") or language
+
+    results = payload.get("results")
+    if not transcript and isinstance(results, dict):
+        channels = results.get("channels") or []
+        if channels and isinstance(channels[0], dict):
+            alternatives = channels[0].get("alternatives") or []
+            if alternatives and isinstance(alternatives[0], dict):
+                transcript = alternatives[0].get("transcript") or ""
+                language = alternatives[0].get("language") or language
+
+    transcript = str(transcript or "").strip()
+    language = str(language or "en").strip() or "en"
+    return transcript, language
+
+
+def transcribe_with_asr(audio_bytes, filename, content_type):
+    """Forward audio to the external ASR API and return transcript text."""
+    response = http_requests.post(
+        ASR_API_URL,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {ASR_API_KEY}",
+            "X-API-Key": ASR_API_KEY,
+        },
+        files={
+            ASR_FILE_FIELD: (
+                filename or "audio",
+                audio_bytes,
+                content_type or "application/octet-stream",
+            )
+        },
+        timeout=ASR_TIMEOUT_SECONDS,
+    )
+
+    logger.info("ASR API response status: %s", response.status_code)
+
+    if not response.ok:
+        logger.error("ASR API failure body: %s", response.text[:500])
+        raise RuntimeError(f"ASR API request failed with status {response.status_code}")
+
     try:
-        subprocess.run([FFMPEG_PATH, "-version"], 
-                      capture_output=True, 
-                      timeout=5,
-                      check=True)
-        return True
-    except (subprocess.CalledProcessError, FileNotFoundError):
-        return False
+        payload = response.json()
+    except ValueError as exc:
+        logger.error("ASR API returned non-JSON response")
+        raise RuntimeError("ASR API returned invalid JSON") from exc
 
+    transcript, language = extract_asr_result(payload)
+    if not transcript:
+        raise RuntimeError("ASR API response did not include a transcript")
 
-# ─────────────────────────────────────────────────────────────────────────────
-# HEALTH CHECK ENDPOINT
-# ─────────────────────────────────────────────────────────────────────────────
+    return transcript, language
+
 
 @app.route("/health", methods=["GET"])
 def health_check():
-    """Health check endpoint for deployment monitoring"""
+    """Health check endpoint for deployment monitoring."""
     health_status = {
         "status": "ok",
         "service": "rapid-response-backend",
-        "whisper_loaded": model is not None,
-        "ffmpeg_available": check_ffmpeg(),
+        "transcription_available": bool(ASR_API_URL and ASR_API_KEY),
     }
     logger.info("Health check passed")
     return jsonify(health_status), 200
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# TRANSCRIPTION ENDPOINT
-# ─────────────────────────────────────────────────────────────────────────────
-
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
-    """
-    Convert audio file to text using Whisper
-    Supports English and Hindi
-    """
-    if model is None:
-        logger.error("Whisper model not loaded")
-        return jsonify({"error": "Transcription service unavailable"}), 503
+    """Forward uploaded audio to the external ASR API."""
+    logger.info("Transcribe request received")
+
+    if not ASR_API_KEY or not ASR_API_URL:
+        logger.error("ASR service not configured")
+        return jsonify({"error": "ASR service not configured"}), 503
 
     if "audio" not in request.files:
         logger.warning("No audio file provided")
         return jsonify({"error": "No audio file provided"}), 400
 
     file = request.files["audio"]
-    
     if file.filename == "":
-        logger.warning("Empty filename")
+        logger.warning("No file selected")
         return jsonify({"error": "No file selected"}), 400
 
-    input_path = f"/tmp/input_{uuid.uuid4()}.tmp"
-    output_path = f"/tmp/output_{uuid.uuid4()}.wav"
-
     try:
-        # Save uploaded file
-        file.save(input_path)
-        logger.info(f"Audio file received: {file.filename}")
+        audio_bytes = file.read()
+        if not audio_bytes:
+            logger.warning("Empty audio file received")
+            return jsonify({"error": "Empty audio file"}), 400
 
-        # Check FFmpeg availability
-        if not check_ffmpeg():
-            logger.error("FFmpeg not available")
-            return jsonify({"error": "Audio processing service unavailable"}), 503
-
-        # Convert audio with FFmpeg
-        logger.info("Converting audio with FFmpeg...")
-        subprocess.run([
-            FFMPEG_PATH,
-            "-y",
-            "-i", input_path,
-            "-ar", "16000",
-            "-ac", "1",
-            output_path
-        ], check=True, capture_output=True, timeout=30)
-
-        # Transcribe with Whisper
-        logger.info("Transcribing with Whisper...")
-        result = model.transcribe(
-            output_path,
-            language="en",
-            initial_prompt="Emergency call in India. Only Hindi or English speech.",
-            fp16=False
+        transcript, detected_lang = transcribe_with_asr(
+            audio_bytes,
+            file.filename,
+            file.mimetype,
         )
 
-        raw_text = result["text"]
-        detected_lang = result.get("language", "unknown")
-
-        logger.info(f"Transcription complete - Language: {detected_lang}, Text: {raw_text[:50]}...")
-
-        # Language filter (strict)
-        if detected_lang not in ["en", "hi"]:
-            logger.warning(f"Unsupported language detected: {detected_lang}")
-            return jsonify({
-                "transcript": "",
-                "normalized": "",
-                "error": "Unsupported language detected"
-            }), 400
-
-        # Clean and normalize
-        filtered = filter_allowed_language(raw_text)
+        filtered = filter_allowed_language(transcript)
         normalized = normalize_text(filtered)
 
-        logger.info("✅ Transcription successful")
-        return jsonify({
-            "transcript": filtered,
-            "normalized": normalized,
-            "language": detected_lang
-        }), 200
+        logger.info("Transcript length: %s", len(filtered))
 
-    except subprocess.TimeoutExpired:
-        logger.error("FFmpeg timeout")
-        return jsonify({"error": "Audio processing timeout"}), 504
+        return jsonify(
+            {
+                "transcript": filtered,
+                "normalized": normalized,
+                "language": detected_lang or "en",
+            }
+        ), 200
 
-    except subprocess.CalledProcessError as e:
-        logger.error(f"FFmpeg error: {e}")
-        return jsonify({"error": "Audio processing failed"}), 500
+    except http_requests.Timeout:
+        logger.error("ASR API timeout")
+        return jsonify({"error": "ASR API request timed out"}), 500
 
-    except Exception as e:
-        logger.error(f"Transcription error: {type(e).__name__}: {str(e)}")
-        return jsonify({"error": f"Transcription failed: {str(e)}"}), 500
+    except http_requests.RequestException as exc:
+        logger.error("ASR API request failed: %s", exc)
+        return jsonify({"error": "ASR API request failed"}), 500
 
-    finally:
-        # Cleanup temp files
-        for path in [input_path, output_path]:
-            if os.path.exists(path):
-                try:
-                    os.remove(path)
-                except Exception as e:
-                    logger.warning(f"Failed to cleanup {path}: {e}")
+    except RuntimeError as exc:
+        logger.error("Transcription failed: %s", exc)
+        return jsonify({"error": str(exc)}), 500
 
+    except Exception as exc:
+        logger.error("Unexpected transcription error: %s", exc)
+        return jsonify({"error": "Transcription failed"}), 500
 
-# ─────────────────────────────────────────────────────────────────────────────
-# SMS ENDPOINT
-# ─────────────────────────────────────────────────────────────────────────────
 
 @app.route("/send-emergency-sms", methods=["POST"])
 def send_emergency_sms():
@@ -245,10 +219,12 @@ def send_emergency_sms():
     """
     if not FAST2SMS_API_KEY:
         logger.error("FAST2SMS_API_KEY not configured")
-        return jsonify({
-            "success": False,
-            "message": "SMS service not configured"
-        }), 503
+        return jsonify(
+            {
+                "success": False,
+                "message": "SMS service not configured",
+            }
+        ), 503
 
     try:
         data = request.get_json()
@@ -257,7 +233,6 @@ def send_emergency_sms():
             logger.warning("Empty JSON body")
             return jsonify({"error": "No JSON body"}), 400
 
-        # Extract incident data
         to_number = data.get("to", "8303794584")
         user_name = data.get("userName", "Guest")
         room = data.get("room", "Unknown")
@@ -268,13 +243,11 @@ def send_emergency_sms():
         lat = data.get("lat")
         lng = data.get("lng")
 
-        # Clean phone number
         clean_number = to_number.replace("+91", "").replace(" ", "").strip()
-        logger.info(f"📱 Preparing SMS to: {clean_number}")
+        logger.info("Preparing SMS to: %s", clean_number)
 
-        # Build SMS body
         lines = []
-        lines.append(f"🚨 EMERGENCY ALERT - {ai_type}")
+        lines.append(f"EMERGENCY ALERT - {ai_type}")
         lines.append(f"Priority: {ai_priority}")
         lines.append(f"Situation: {ai_summary}")
         lines.append(f"Name: {user_name}")
@@ -290,9 +263,8 @@ def send_emergency_sms():
 
         sms_body = " | ".join(lines)
 
-        logger.info(f"Sending SMS (body length: {len(sms_body)})")
+        logger.info("Sending SMS (body length: %s)", len(sms_body))
 
-        # Call Fast2SMS API
         response = http_requests.post(
             "https://www.fast2sms.com/dev/bulkV2",
             data={
@@ -306,86 +278,85 @@ def send_emergency_sms():
                 "authorization": FAST2SMS_API_KEY,
                 "Cache-Control": "no-cache",
             },
-            timeout=10
+            timeout=10,
         )
 
         result = response.json()
-        logger.info(f"Fast2SMS response: {result}")
+        logger.info("Fast2SMS response: %s", result)
 
         if result.get("return"):
-            logger.info(f"✅ SMS sent successfully to {clean_number}")
-            return jsonify({
-                "success": True,
-                "message": "Emergency SMS sent successfully",
-                "smsBody": sms_body,
-            }), 200
-        else:
-            error_msg = result.get("message", "Unknown error")
-            logger.error(f"SMS send failed: {error_msg}")
-            return jsonify({
+            logger.info("SMS sent successfully to %s", clean_number)
+            return jsonify(
+                {
+                    "success": True,
+                    "message": "Emergency SMS sent successfully",
+                    "smsBody": sms_body,
+                }
+            ), 200
+
+        error_msg = result.get("message", "Unknown error")
+        logger.error("SMS send failed: %s", error_msg)
+        return jsonify(
+            {
                 "success": False,
                 "message": f"Failed to send SMS: {error_msg}",
                 "error": result,
-            }), 400
+            }
+        ), 400
 
     except http_requests.Timeout:
         logger.error("Fast2SMS API timeout")
-        return jsonify({
-            "success": False,
-            "message": "SMS service timeout"
-        }), 504
+        return jsonify(
+            {
+                "success": False,
+                "message": "SMS service timeout",
+            }
+        ), 504
 
-    except http_requests.RequestException as e:
-        logger.error(f"Network error sending SMS: {e}")
-        return jsonify({
-            "success": False,
-            "message": "Network error"
-        }), 500
+    except http_requests.RequestException as exc:
+        logger.error("Network error sending SMS: %s", exc)
+        return jsonify(
+            {
+                "success": False,
+                "message": "Network error",
+            }
+        ), 500
 
-    except Exception as e:
-        logger.error(f"Unexpected error in SMS endpoint: {type(e).__name__}: {e}")
-        return jsonify({
-            "success": False,
-            "message": f"Error: {str(e)}"
-        }), 500
+    except Exception as exc:
+        logger.error("Unexpected error in SMS endpoint: %s", exc)
+        return jsonify(
+            {
+                "success": False,
+                "message": f"Error: {str(exc)}",
+            }
+        ), 500
 
-
-# ─────────────────────────────────────────────────────────────────────────────
-# ERROR HANDLERS
-# ─────────────────────────────────────────────────────────────────────────────
 
 @app.errorhandler(404)
 def not_found(error):
-    logger.warning(f"404 Not Found: {request.path}")
+    logger.warning("404 Not Found: %s", request.path)
     return jsonify({"error": "Endpoint not found"}), 404
 
 
 @app.errorhandler(405)
 def method_not_allowed(error):
-    logger.warning(f"405 Method Not Allowed: {request.method} {request.path}")
+    logger.warning("405 Method Not Allowed: %s %s", request.method, request.path)
     return jsonify({"error": "Method not allowed"}), 405
 
 
 @app.errorhandler(500)
 def internal_error(error):
-    logger.error(f"500 Internal Server Error: {error}")
+    logger.error("500 Internal Server Error: %s", error)
     return jsonify({"error": "Internal server error"}), 500
 
 
-# ─────────────────────────────────────────────────────────────────────────────
-# APPLICATION ENTRY POINT
-# ─────────────────────────────────────────────────────────────────────────────
-
 if __name__ == "__main__":
     logger.info("=" * 70)
-    logger.info("🚀 RAPID RESPONSE BACKEND - STARTING")
+    logger.info("RAPID RESPONSE BACKEND - STARTING")
     logger.info("=" * 70)
-    
-    # In production, Gunicorn will handle this
-    # This is only for local testing
     app.run(
         host="0.0.0.0",
         port=PORT,
         debug=DEBUG,
-        use_reloader=False
+        use_reloader=False,
     )

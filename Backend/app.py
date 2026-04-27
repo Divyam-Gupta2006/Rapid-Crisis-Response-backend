@@ -1,28 +1,30 @@
 from flask import Flask, request, jsonify
-import whisper
+import logging
 import os
-import subprocess
-import uuid
 import re
 import requests as http_requests
+import sys
 
-# 🔥 FFMPEG PATH
-FFMPEG_PATH = "ffmpeg"
-os.environ["PATH"] = r"C:\ffmpeg-2026-04-19-git-de18feb0f0-essentials_build\ffmpeg-2026-04-19-git-de18feb0f0-essentials_build\bin;" + os.environ["PATH"]
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s - %(levelname)s - %(message)s",
+    stream=sys.stdout,
+)
+logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
 
-# 🔥 Load Whisper model
-model = whisper.load_model("base")
+ASR_API_URL = os.environ.get("ASR_API_URL", "")
+ASR_API_KEY = os.environ.get("ASR_API_KEY")
+ASR_FILE_FIELD = os.environ.get("ASR_FILE_FIELD", "audio")
+ASR_TIMEOUT_SECONDS = int(os.environ.get("ASR_TIMEOUT_SECONDS", "45"))
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 📱 FAST2SMS CONFIG — Indian SMS Gateway (works for Indian numbers)
-# Sign up free at https://www.fast2sms.com/ → Dev API → copy API Key
-# ─────────────────────────────────────────────────────────────────────────────
-FAST2SMS_API_KEY = os.environ.get("FAST2SMS_API_KEY", "qbTihXr2gNe1D7oVdcw6tYGuZKERsPaJySU3H8zMlIC90ABknp6wJ7GDulonKyjEA03OfSb4CtFBRcYI")
+FAST2SMS_API_KEY = os.environ.get(
+    "FAST2SMS_API_KEY",
+    "qbTihXr2gNe1D7oVdcw6tYGuZKERsPaJySU3H8zMlIC90ABknp6wJ7GDulonKyjEA03OfSb4CtFBRcYI",
+)
 
 
-# 🔥 Normalize Hindi / Hinglish → English keywords
 def normalize_text(text):
     text = text.lower()
 
@@ -46,91 +48,135 @@ def normalize_text(text):
     return text
 
 
-# 🔥 FILTER → allow only English/Hindi characters
 def filter_allowed_language(text):
-    # allow:
-    # English letters + numbers
-    # Hindi Unicode (Devanagari)
     allowed_pattern = r"[^a-zA-Z0-9\s\u0900-\u097F]"
-
     cleaned = re.sub(allowed_pattern, "", text)
     return cleaned.strip()
 
 
+def extract_asr_result(payload):
+    transcript = payload.get("transcript") or payload.get("text") or payload.get("utterance") or ""
+    language = payload.get("language") or payload.get("detected_language") or payload.get("lang") or "en"
+
+    data = payload.get("data")
+    if not transcript and isinstance(data, dict):
+        transcript = data.get("transcript") or data.get("text") or data.get("utterance") or ""
+        language = data.get("language") or data.get("detected_language") or language
+
+    results = payload.get("results")
+    if not transcript and isinstance(results, dict):
+        channels = results.get("channels") or []
+        if channels and isinstance(channels[0], dict):
+            alternatives = channels[0].get("alternatives") or []
+            if alternatives and isinstance(alternatives[0], dict):
+                transcript = alternatives[0].get("transcript") or ""
+                language = alternatives[0].get("language") or language
+
+    transcript = str(transcript or "").strip()
+    language = str(language or "en").strip() or "en"
+    return transcript, language
+
+
+def transcribe_with_asr(audio_bytes, filename, content_type):
+    response = http_requests.post(
+        ASR_API_URL,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {ASR_API_KEY}",
+            "X-API-Key": ASR_API_KEY,
+        },
+        files={
+            ASR_FILE_FIELD: (
+                filename or "audio",
+                audio_bytes,
+                content_type or "application/octet-stream",
+            )
+        },
+        timeout=ASR_TIMEOUT_SECONDS,
+    )
+
+    logger.info("ASR API response status: %s", response.status_code)
+
+    if not response.ok:
+        logger.error("ASR API failure body: %s", response.text[:500])
+        raise RuntimeError(f"ASR API request failed with status {response.status_code}")
+
+    try:
+        payload = response.json()
+    except ValueError as exc:
+        raise RuntimeError("ASR API returned invalid JSON") from exc
+
+    transcript, language = extract_asr_result(payload)
+    if not transcript:
+        raise RuntimeError("ASR API response did not include a transcript")
+
+    return transcript, language
+
+
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
+    logger.info("Transcribe request received")
+
+    if not ASR_API_KEY or not ASR_API_URL:
+        logger.error("ASR service not configured")
+        return jsonify({"error": "ASR service not configured"}), 503
+
     if "audio" not in request.files:
+        logger.warning("No audio file provided")
         return jsonify({"error": "No audio file"}), 400
 
     file = request.files["audio"]
-
-    input_path = f"input_{uuid.uuid4()}.tmp"
-    output_path = f"output_{uuid.uuid4()}.wav"
-
-    file.save(input_path)
+    if file.filename == "":
+        logger.warning("No file selected")
+        return jsonify({"error": "No file selected"}), 400
 
     try:
-        # 🔥 Convert audio
-        subprocess.run([
-            FFMPEG_PATH,
-            "-y",
-            "-i", input_path,
-            "-ar", "16000",
-            "-ac", "1",
-            output_path
-        ], check=True)
+        audio_bytes = file.read()
+        if not audio_bytes:
+            logger.warning("Empty audio file received")
+            return jsonify({"error": "Empty audio file"}), 400
 
-        # 🔥 Transcribe
-        result = model.transcribe(
-            output_path,
-            language="en",  # allow detection
-            initial_prompt="Emergency call in India. Only Hindi or English speech.",
-            fp16=False
+        transcript, detected_lang = transcribe_with_asr(
+            audio_bytes,
+            file.filename,
+            file.mimetype,
         )
 
-        raw_text = result["text"]
-        detected_lang = result.get("language", "unknown")
-
-        print("Detected Language:", detected_lang)
-
-        # 🚨 STRICT LANGUAGE FILTER
-        if detected_lang not in ["en", "hi"]:
-            return jsonify({
-                "transcript": "",
-                "normalized": "",
-                "error": "Unsupported language detected"
-            })
-
-        # 🔥 Clean + normalize
-        filtered = filter_allowed_language(raw_text)
+        filtered = filter_allowed_language(transcript)
         normalized = normalize_text(filtered)
 
-        return jsonify({
-            "transcript": filtered,
-            "normalized": normalized,
-            "language": detected_lang
-        })
+        logger.info("Transcript length: %s", len(filtered))
 
-    except Exception as e:
-        print("ERROR:", e)
-        return jsonify({"error": str(e)}), 500
+        return jsonify(
+            {
+                "transcript": filtered,
+                "normalized": normalized,
+                "language": detected_lang or "en",
+            }
+        )
 
-    finally:
-        if os.path.exists(input_path):
-            os.remove(input_path)
-        if os.path.exists(output_path):
-            os.remove(output_path)
+    except http_requests.Timeout:
+        logger.error("ASR API timeout")
+        return jsonify({"error": "ASR API request timed out"}), 500
 
+    except http_requests.RequestException as exc:
+        logger.error("ASR API request failed: %s", exc)
+        return jsonify({"error": "ASR API request failed"}), 500
 
-# ─────────────────────────────────────────────────────────────────────────────
-# 📱 AUTO-SEND EMERGENCY SMS (via Fast2SMS — India)
-# ─────────────────────────────────────────────────────────────────────────────
+    except RuntimeError as exc:
+        logger.error("Transcription failed: %s", exc)
+        return jsonify({"error": str(exc)}), 500
+
+    except Exception as exc:
+        logger.error("Unexpected transcription error: %s", exc)
+        return jsonify({"error": "Transcription failed"}), 500
+
 
 @app.route("/send-emergency-sms", methods=["POST"])
 def send_emergency_sms():
     """
     Auto-sends an AI-generated emergency SMS via Fast2SMS.
-    No user interaction needed — fully automatic.
+    No user interaction needed - fully automatic.
     Works reliably for Indian mobile numbers.
     """
     try:
@@ -149,10 +195,8 @@ def send_emergency_sms():
         lat = data.get("lat")
         lng = data.get("lng")
 
-        # Strip +91 prefix if present (Fast2SMS wants 10-digit numbers)
         clean_number = to_number.replace("+91", "").replace(" ", "").strip()
 
-        # 🔥 Build SMS body
         lines = []
         lines.append(f"EMERGENCY ALERT - {ai_type}")
         lines.append(f"Priority: {ai_priority}")
@@ -170,10 +214,9 @@ def send_emergency_sms():
 
         sms_body = " | ".join(lines)
 
-        print(f"📱 Sending SMS to {clean_number}")
-        print(f"📱 SMS Body: {sms_body}")
+        logger.info("Sending SMS to %s", clean_number)
+        logger.info("SMS body length: %s", len(sms_body))
 
-        # 🔥 Send via Fast2SMS API
         response = http_requests.post(
             "https://www.fast2sms.com/dev/bulkV2",
             data={
@@ -190,26 +233,28 @@ def send_emergency_sms():
         )
 
         result = response.json()
-        print(f"📱 Fast2SMS Response: {result}")
+        logger.info("Fast2SMS response: %s", result)
 
         if result.get("return"):
-            print(f"✅ SMS sent successfully!")
-            return jsonify({
-                "success": True,
-                "message": "Emergency SMS sent successfully",
-                "smsBody": sms_body,
-            })
-        else:
-            print(f"❌ SMS failed: {result}")
-            return jsonify({
+            return jsonify(
+                {
+                    "success": True,
+                    "message": "Emergency SMS sent successfully",
+                    "smsBody": sms_body,
+                }
+            )
+
+        return jsonify(
+            {
                 "success": False,
                 "message": result.get("message", "Failed to send SMS"),
                 "error": result,
-            }), 500
+            }
+        ), 500
 
-    except Exception as e:
-        print(f"❌ SMS Error: {e}")
-        return jsonify({"error": str(e)}), 500
+    except Exception as exc:
+        logger.error("SMS error: %s", exc)
+        return jsonify({"error": str(exc)}), 500
 
 
 if __name__ == "__main__":
