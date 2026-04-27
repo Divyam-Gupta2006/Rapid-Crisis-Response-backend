@@ -1,0 +1,1 @@
+web: gunicorn -w 2 -b 0.0.0.0:$PORT -t 60 --log-level info app_production:app
