@@ -10,6 +10,8 @@ import os
 import re
 import requests as http_requests
 import sys
+import tempfile
+from sarvamai import SarvamAI
 
 logging.basicConfig(
     level=logging.INFO,
@@ -33,16 +35,14 @@ CORS(
 
 PORT = int(os.environ.get("PORT", 5000))
 DEBUG = os.environ.get("DEBUG", "false").lower() == "true"
-ASR_API_URL = os.environ.get("ASR_API_URL", "")
-ASR_API_KEY = os.environ.get("ASR_API_KEY")
-ASR_FILE_FIELD = os.environ.get("ASR_FILE_FIELD", "audio")
-ASR_TIMEOUT_SECONDS = int(os.environ.get("ASR_TIMEOUT_SECONDS", "45"))
+api_subscription_key = os.environ.get("SARVAM_API_KEY")
+sarvam_client = SarvamAI(api_subscription_key=api_subscription_key) if api_subscription_key else None
 
 FAST2SMS_API_KEY = os.environ.get("FAST2SMS_API_KEY", "")
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 logger.info("Backend starting on PORT: %s", PORT)
-logger.info("ASR configured: %s", bool(ASR_API_URL and ASR_API_KEY))
+logger.info("Sarvam configured: %s", bool(api_subscription_key))
 logger.info("Fast2SMS API configured: %s", bool(FAST2SMS_API_KEY))
 
 
@@ -77,66 +77,26 @@ def filter_allowed_language(text):
     return cleaned.strip()
 
 
-def extract_asr_result(payload):
-    """Extract transcript and language from a generic ASR JSON response."""
-    transcript = payload.get("transcript") or payload.get("text") or payload.get("utterance") or ""
-    language = payload.get("language") or payload.get("detected_language") or payload.get("lang") or "en"
+def extract_sarvam_transcript(response):
+    """Extract transcript text from the Sarvam SDK response safely."""
+    if hasattr(response, "model_dump"):
+        payload = response.model_dump()
+    elif hasattr(response, "dict"):
+        payload = response.dict()
+    else:
+        payload = response
 
-    data = payload.get("data")
-    if not transcript and isinstance(data, dict):
-        transcript = data.get("transcript") or data.get("text") or data.get("utterance") or ""
-        language = data.get("language") or data.get("detected_language") or language
+    transcript = ""
+    if isinstance(payload, dict):
+        if "transcript" in payload:
+            transcript = payload["transcript"]
+        else:
+            transcript = payload.get("text")
 
-    results = payload.get("results")
-    if not transcript and isinstance(results, dict):
-        channels = results.get("channels") or []
-        if channels and isinstance(channels[0], dict):
-            alternatives = channels[0].get("alternatives") or []
-            if alternatives and isinstance(alternatives[0], dict):
-                transcript = alternatives[0].get("transcript") or ""
-                language = alternatives[0].get("language") or language
+    if transcript is None or transcript == "":
+        transcript = str(payload)
 
-    transcript = str(transcript or "").strip()
-    language = str(language or "en").strip() or "en"
-    return transcript, language
-
-
-def transcribe_with_asr(audio_bytes, filename, content_type):
-    """Forward audio to the external ASR API and return transcript text."""
-    response = http_requests.post(
-        ASR_API_URL,
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {ASR_API_KEY}",
-            "X-API-Key": ASR_API_KEY,
-        },
-        files={
-            ASR_FILE_FIELD: (
-                filename or "audio",
-                audio_bytes,
-                content_type or "application/octet-stream",
-            )
-        },
-        timeout=ASR_TIMEOUT_SECONDS,
-    )
-
-    logger.info("ASR API response status: %s", response.status_code)
-
-    if not response.ok:
-        logger.error("ASR API failure body: %s", response.text[:500])
-        raise RuntimeError(f"ASR API request failed with status {response.status_code}")
-
-    try:
-        payload = response.json()
-    except ValueError as exc:
-        logger.error("ASR API returned non-JSON response")
-        raise RuntimeError("ASR API returned invalid JSON") from exc
-
-    transcript, language = extract_asr_result(payload)
-    if not transcript:
-        raise RuntimeError("ASR API response did not include a transcript")
-
-    return transcript, language
+    return str(transcript or "").strip()
 
 
 @app.route("/health", methods=["GET"])
@@ -145,7 +105,7 @@ def health_check():
     health_status = {
         "status": "ok",
         "service": "rapid-response-backend",
-        "transcription_available": bool(ASR_API_URL and ASR_API_KEY),
+        "transcription_available": bool(api_subscription_key),
     }
     logger.info("Health check passed")
     return jsonify(health_status), 200
@@ -153,12 +113,12 @@ def health_check():
 
 @app.route("/transcribe", methods=["POST"])
 def transcribe():
-    """Forward uploaded audio to the external ASR API."""
+    """Transcribe uploaded audio with Sarvam AI speech-to-text."""
     logger.info("Transcribe request received")
 
-    if not ASR_API_KEY or not ASR_API_URL:
-        logger.error("ASR service not configured")
-        return jsonify({"error": "ASR service not configured"}), 503
+    if not api_subscription_key or sarvam_client is None:
+        logger.error("SARVAM_API_KEY not configured")
+        return jsonify({"error": "Sarvam transcription service not configured"}), 503
 
     if "audio" not in request.files:
         logger.warning("No audio file provided")
@@ -169,17 +129,31 @@ def transcribe():
         logger.warning("No file selected")
         return jsonify({"error": "No file selected"}), 400
 
+    temp_file_path = None
+
     try:
         audio_bytes = file.read()
         if not audio_bytes:
             logger.warning("Empty audio file received")
             return jsonify({"error": "Empty audio file"}), 400
 
-        transcript, detected_lang = transcribe_with_asr(
-            audio_bytes,
-            file.filename,
-            file.mimetype,
-        )
+        suffix = os.path.splitext(file.filename or "")[1] or ".tmp"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_audio:
+            temp_audio.write(audio_bytes)
+            temp_file_path = temp_audio.name
+
+        with open(temp_file_path, "rb") as temp_audio:
+            response = sarvam_client.speech_to_text.transcribe(
+                file=temp_audio,
+                model="saaras:v3",
+                mode="transcribe",
+            )
+
+        logger.info("Sarvam API transcription succeeded")
+
+        transcript = extract_sarvam_transcript(response)
+        if not transcript:
+            raise RuntimeError("Sarvam API returned an empty transcript")
 
         filtered = filter_allowed_language(transcript)
         normalized = normalize_text(filtered)
@@ -190,25 +164,20 @@ def transcribe():
             {
                 "transcript": filtered,
                 "normalized": normalized,
-                "language": detected_lang or "en",
+                "language": "en",
             }
         ), 200
 
-    except http_requests.Timeout:
-        logger.error("ASR API timeout")
-        return jsonify({"error": "ASR API request timed out"}), 500
-
-    except http_requests.RequestException as exc:
-        logger.error("ASR API request failed: %s", exc)
-        return jsonify({"error": "ASR API request failed"}), 500
-
-    except RuntimeError as exc:
-        logger.error("Transcription failed: %s", exc)
+    except Exception as exc:
+        logger.error("Sarvam API transcription failed: %s", exc)
         return jsonify({"error": str(exc)}), 500
 
-    except Exception as exc:
-        logger.error("Unexpected transcription error: %s", exc)
-        return jsonify({"error": "Transcription failed"}), 500
+    finally:
+        if temp_file_path and os.path.exists(temp_file_path):
+            try:
+                os.remove(temp_file_path)
+            except OSError as cleanup_error:
+                logger.error("Failed to delete temp file %s: %s", temp_file_path, cleanup_error)
 
 
 @app.route("/send-emergency-sms", methods=["POST"])
