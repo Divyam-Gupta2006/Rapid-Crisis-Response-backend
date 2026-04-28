@@ -12,7 +12,7 @@ export interface EmergencyContext {
   transcript: string;
   aiType: string;
   aiPriority: string;
-  aiSummary: string;
+  shortSummary: string;
 }
 
 export interface SMSResult {
@@ -52,7 +52,7 @@ function buildSmsBody(
 
   lines.push(`🚨 EMERGENCY ALERT - ${context.aiType}`);
   lines.push(`Priority: ${context.aiPriority}`);
-  lines.push(`Situation: ${context.aiSummary}`);
+  lines.push(`Situation: ${context.shortSummary}`);
   lines.push(`Name: ${context.userName}`);
   lines.push(`Location: Room ${context.room}`);
 
